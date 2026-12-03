@@ -11,10 +11,10 @@ from HersheyFonts import HersheyFonts
 # usable travel dimensions of your gantry.
 # ==========================================
 
-MAX_X = 400.0  # Maximum usable X travel, mm
-MAX_Y = 300.0  # Maximum usable Y travel, mm
+MAX_X = 350.0  # Maximum usable X travel, mm
+MAX_Y = 250.0  # Maximum usable Y travel, mm
 
-DEFAULT_MARGIN = 10.0
+DEFAULT_MARGIN = 20.0
 DEFAULT_HEIGHT = 20.0
 DEFAULT_FEED = 600
 
