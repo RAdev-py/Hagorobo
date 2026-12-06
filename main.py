@@ -67,7 +67,7 @@ def text_to_gcode(
 
     # Load the single-line font.
     font = HersheyFonts()
-    font.load_default_font()
+    font.load_default_font("cursive")
 
     # Generate line segments from text.
     lines = list(font.lines_for_text(text))
