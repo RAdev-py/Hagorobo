@@ -6,29 +6,29 @@ from HersheyFonts import HersheyFonts
 
 # ==========================================
 # MACHINE CONFIGURATION
-# Replace these placeholders with measured
-# usable travel dimensions of your gantry.
+# Board: 13 inches long x 9 inches high
 # ==========================================
 
-MAX_X = 350.0  # Maximum usable X travel, mm
-MAX_Y = 250.0  # Maximum usable Y travel, mm
+MAX_X = 330.2  # 13 inches, in mm
+MAX_Y = 228.6  # 9 inches, in mm
 
-DEFAULT_MARGIN = 20.0
-DEFAULT_HEIGHT = 20.0
-DEFAULT_FEED = 600
+DEFAULT_MARGIN = 10.0
+DEFAULT_HEIGHT = 10.0
+DEFAULT_FEED = 800
 
 # ==========================================
 # Z-AXIS PEN CONFIGURATION
-# Adjust these values for your pen-lifting
-# mechanism and its physical travel limits.
 # ==========================================
 
-PEN_UP_Z = 5.0    # Pen raised, mm
-PEN_DOWN_Z = 0.0  # Pen touching paper, mm
+PEN_UP_Z = 0.0
+PEN_DOWN_Z = 5.0
+
+# Tolerance for matching connected segments (mm)
+EPSILON = 0.001
 
 
 def check_bounds(x, y, margin):
-    """Raise an error if a point exceeds the safe drawing area."""
+    """Reject points outside the usable drawing area."""
 
     min_x = margin
     min_y = margin
@@ -55,11 +55,17 @@ def text_to_gcode(
     margin_mm: float = DEFAULT_MARGIN,
     feed_rate: int = DEFAULT_FEED,
 ):
-    """Convert text to boundary-checked G-code with pen up/down."""
+    """Generate G-code only if the requested text fits the board."""
 
-    # Validate machine and drawing settings.
+    # ==========================================
+    # Validate settings
+    # ==========================================
+
+    if not text.strip():
+        raise ValueError("Text cannot be empty.")
+
     if MAX_X <= 0 or MAX_Y <= 0:
-        raise ValueError("Machine dimensions must be positive.")
+        raise ValueError("Board dimensions must be positive.")
 
     if margin_mm < 0:
         raise ValueError("Margin cannot be negative.")
@@ -76,17 +82,31 @@ def text_to_gcode(
     if PEN_UP_Z == PEN_DOWN_Z:
         raise ValueError("Pen-up and pen-down positions must differ.")
 
-    # Load the single-line font.
+    # Available dimensions after margins.
+    available_width = MAX_X - 2 * margin_mm
+    available_height = MAX_Y - 2 * margin_mm
+
+    # Reject requested heights that exceed the usable board height.
+    if height_mm > available_height:
+        raise ValueError(
+            f"Requested text height of {height_mm:.2f} mm "
+            f"exceeds the available board height of "
+            f"{available_height:.2f} mm."
+        )
+
+    # ==========================================
+    # Load font and generate line segments
+    # ==========================================
+
     font = HersheyFonts()
     font.load_default_font("cursive")
 
-    # Generate line segments from text.
     lines = list(font.lines_for_text(text))
 
     if not lines:
         raise ValueError("No drawable text was generated.")
 
-    # Find the original font-coordinate boundaries.
+    # Find font-coordinate boundaries.
     xs = []
     ys = []
 
@@ -94,13 +114,18 @@ def text_to_gcode(
         xs.extend([x1, x2])
         ys.extend([y1, y2])
 
-    min_font_x, max_font_x = min(xs), max(xs)
-    min_font_y, max_font_y = min(ys), max(ys)
+    min_font_x = min(xs)
+    max_font_x = max(xs)
+    min_font_y = min(ys)
+    max_font_y = max(ys)
 
     original_width = max_font_x - min_font_x
     original_height = max_font_y - min_font_y
 
-    # Scale the text to the requested height.
+    # ==========================================
+    # Calculate scale for the requested height
+    # ==========================================
+
     if original_height > 0:
         scale = height_mm / original_height
     elif original_width > 0:
@@ -108,73 +133,109 @@ def text_to_gcode(
     else:
         raise ValueError("Text has zero width and height.")
 
-    # Calculate the final text dimensions.
     text_width = original_width * scale
     text_height = original_height * scale
 
-    available_width = MAX_X - 2 * margin_mm
-    available_height = MAX_Y - 2 * margin_mm
-
+    # Reject text that would exceed the usable width.
     if text_width > available_width:
         raise ValueError(
-            f"Text width ({text_width:.2f} mm) exceeds "
-            f"available width ({available_width:.2f} mm)."
+            f"Text cannot fit at the requested height of "
+            f"{height_mm:.2f} mm.\n"
+            f"Required width: {text_width:.2f} mm.\n"
+            f"Available width: {available_width:.2f} mm.\n"
+            f"Reduce the requested height or shorten the text."
         )
 
+    # Explicit height check.
     if text_height > available_height:
         raise ValueError(
             f"Text height ({text_height:.2f} mm) exceeds "
             f"available height ({available_height:.2f} mm)."
         )
 
-    # Convert font coordinates into machine coordinates.
+    # ==========================================
+    # Convert font coordinates to machine coordinates
+    # ==========================================
+
     def transform(x, y):
         machine_x = margin_mm + (x - min_font_x) * scale
         machine_y = margin_mm + (max_font_y - y) * scale
         return machine_x, machine_y
 
-    # Generate the G-code in memory first.
+    # ==========================================
+    # Generate G-code
+    # ==========================================
+
     gcode = [
         "; HagoRobo text drawing",
         "; Generated by main.py",
-        "; Verify machine position and Z travel before use",
-        "G21",                   # Millimeters
-        "G90",                   # Absolute coordinates
-        f"G1 F{feed_rate}",      # Drawing feed rate
-        f"G0 Z{PEN_UP_Z:.3f}",   # Raise pen before starting
+        "; Board dimensions: 330.2 x 228.6 mm",
+        "G21",  # Millimeters
+        "G90",  # Absolute positioning
+        f"G1 F{feed_rate}",
     ]
+
+    pen_is_up = None
+
+    def raise_pen():
+        nonlocal pen_is_up
+
+        if pen_is_up is not True:
+            gcode.append(f"G0 Z{PEN_UP_Z:.3f}")
+            pen_is_up = True
+
+    def lower_pen():
+        nonlocal pen_is_up
+
+        if pen_is_up is not False:
+            gcode.append(f"G1 Z{PEN_DOWN_Z:.3f}")
+            pen_is_up = False
+
+    # Establish initial pen-up position.
+    raise_pen()
+
+    # Draw connected segments without unnecessary pen lifts.
+    previous_end = None
 
     for (x1, y1), (x2, y2) in lines:
         start_x, start_y = transform(x1, y1)
         end_x, end_y = transform(x2, y2)
 
-        # Validate BOTH endpoints before generating commands.
         check_bounds(start_x, start_y, margin_mm)
         check_bounds(end_x, end_y, margin_mm)
 
-        # Move to the beginning of the stroke with pen raised.
-        gcode.append(
-            f"G0 X{start_x:.3f} Y{start_y:.3f}"
+        connected = (
+            previous_end is not None
+            and abs(start_x - previous_end[0]) < EPSILON
+            and abs(start_y - previous_end[1]) < EPSILON
         )
 
-        # Lower the pen onto the paper.
-        gcode.append(f"G1 Z{PEN_DOWN_Z:.3f}")
+        if not connected:
+            raise_pen()
 
-        # Draw the stroke.
+            gcode.append(
+                f"G0 X{start_x:.3f} Y{start_y:.3f}"
+            )
+
+            lower_pen()
+
         gcode.append(
             f"G1 X{end_x:.3f} Y{end_y:.3f}"
         )
 
-        # Raise the pen before repositioning.
-        gcode.append(f"G0 Z{PEN_UP_Z:.3f}")
+        previous_end = (end_x, end_y)
 
-    # Ensure the pen is raised at the end.
+    # Raise the pen once at the end if it is down.
+    raise_pen()
+
     gcode.append("; End of drawing")
-    gcode.append(f"G0 Z{PEN_UP_Z:.3f}")
-    gcode.append("M5")  # Stop spindle, if applicable
-    gcode.append("M30") # End program
+    gcode.append("M5")
+    gcode.append("M30")
 
-    # Save only after all checks have passed.
+    # ==========================================
+    # Save only after all validation succeeds
+    # ==========================================
+
     output_path = Path(output_file)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(gcode) + "\n")
@@ -182,31 +243,35 @@ def text_to_gcode(
     print(f"Text: {text}")
     print(f"Segments: {len(lines)}")
     print(
-        f"Text size: {text_width:.2f} x "
+        f"Text dimensions: {text_width:.2f} x "
         f"{text_height:.2f} mm"
     )
     print(
-        f"Machine area: {MAX_X:.2f} x "
+        f"Board dimensions: {MAX_X:.2f} x "
         f"{MAX_Y:.2f} mm"
     )
     print(
-        f"Drawing area: {available_width:.2f} x "
+        f"Usable area: {available_width:.2f} x "
         f"{available_height:.2f} mm"
     )
     print(f"Pen up Z: {PEN_UP_Z:.2f} mm")
     print(f"Pen down Z: {PEN_DOWN_Z:.2f} mm")
+    print(f"Feed rate: {feed_rate} mm/min")
     print(f"Saved G-code to: {output_path.resolve()}")
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Generate boundary-checked G-code "
-            "for HagoRobo with pen up/down control."
+            "Generate G-code for HagoRobo with strict "
+            "text-height and board-width validation."
         )
     )
 
-    parser.add_argument("text", help="Text to draw")
+    parser.add_argument(
+        "text",
+        help="Text to draw",
+    )
 
     parser.add_argument(
         "--output",
@@ -218,14 +283,14 @@ def main():
         "--height",
         type=float,
         default=DEFAULT_HEIGHT,
-        help="Text height in millimeters",
+        help="Requested text height in millimeters",
     )
 
     parser.add_argument(
         "--margin",
         type=float,
         default=DEFAULT_MARGIN,
-        help="Margin from machine boundaries in millimeters",
+        help="Margin from board edges in millimeters",
     )
 
     parser.add_argument(
