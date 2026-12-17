@@ -1,315 +1,354 @@
-from pathlib import Path
 import argparse
+from pathlib import Path
 
 from HersheyFonts import HersheyFonts
 
 
 # ==========================================
-# MACHINE CONFIGURATION
-# Board: 13 inches long x 9 inches high
+# Board dimensions and machine configuration
 # ==========================================
 
-MAX_X = 330.2  # 13 inches, in mm
-MAX_Y = 228.6  # 9 inches, in mm
+MAX_X = 330.2  # Board length: 13 inches, in mm
+MAX_Y = 228.6  # Drawable height: 9 inches, in mm
 
 DEFAULT_MARGIN = 10.0
 DEFAULT_HEIGHT = 10.0
-DEFAULT_FEED = 800
-
-# ==========================================
-# Z-AXIS PEN CONFIGURATION
-# ==========================================
+DEFAULT_FEED = 800.0
 
 PEN_UP_Z = 0.0
 PEN_DOWN_Z = 5.0
 
-# Tolerance for matching connected segments (mm)
-EPSILON = 0.001
 
+# ==========================================
+# Bounds checking
+# ==========================================
 
 def check_bounds(x, y, margin):
-    """Reject points outside the usable drawing area."""
+    """
+    Check whether a coordinate is inside the drawable board area.
 
+    The margin is applied to all four edges.
+    """
     min_x = margin
-    min_y = margin
     max_x = MAX_X - margin
+
+    min_y = margin
     max_y = MAX_Y - margin
 
     if not (min_x <= x <= max_x):
         raise ValueError(
-            f"X={x:.2f} mm is outside the drawing area "
-            f"({min_x:.2f} to {max_x:.2f} mm)."
+            f"X coordinate {x:.2f} mm is outside the "
+            f"allowed range {min_x:.2f} to {max_x:.2f} mm."
         )
 
     if not (min_y <= y <= max_y):
         raise ValueError(
-            f"Y={y:.2f} mm is outside the drawing area "
-            f"({min_y:.2f} to {max_y:.2f} mm)."
+            f"Y coordinate {y:.2f} mm is outside the "
+            f"allowed range {min_y:.2f} to {max_y:.2f} mm."
         )
 
 
-def text_to_gcode(
-    text: str,
-    output_file: str = "output/test.gcode",
-    height_mm: float = DEFAULT_HEIGHT,
-    margin_mm: float = DEFAULT_MARGIN,
-    feed_rate: int = DEFAULT_FEED,
-):
-    """Generate G-code only if the requested text fits the board."""
+# ==========================================
+# Text-to-G-code conversion
+# ==========================================
 
-    # ==========================================
-    # Validate settings
-    # ==========================================
+def text_to_gcode(
+    text,
+    height_mm=DEFAULT_HEIGHT,
+    margin=DEFAULT_MARGIN,
+    feed=DEFAULT_FEED,
+):
+    """
+    Convert text into G-code using Hershey vector-font strokes.
+
+    The text is scaled proportionally to fit both the available
+    board width and the available board height.
+
+    Args:
+        text: Text to write.
+        height_mm: Maximum requested text height, in mm.
+        margin: Minimum distance from the board edges, in mm.
+        feed: XY movement feed rate, in mm/min.
+
+    Returns:
+        A string containing the generated G-code.
+    """
+
+    # --------------------------------------
+    # Validate inputs
+    # --------------------------------------
 
     if not text.strip():
         raise ValueError("Text cannot be empty.")
 
-    if MAX_X <= 0 or MAX_Y <= 0:
-        raise ValueError("Board dimensions must be positive.")
+    if height_mm <= 0:
+        raise ValueError("Text height must be greater than zero.")
 
-    if margin_mm < 0:
+    if margin < 0:
         raise ValueError("Margin cannot be negative.")
 
-    if 2 * margin_mm >= MAX_X or 2 * margin_mm >= MAX_Y:
-        raise ValueError("Margin leaves no usable drawing area.")
+    if 2 * margin >= MAX_X:
+        raise ValueError("Margin leaves no drawable board width.")
 
-    if height_mm <= 0:
-        raise ValueError("Text height must be positive.")
+    if 2 * margin >= MAX_Y:
+        raise ValueError("Margin leaves no drawable board height.")
 
-    if feed_rate <= 0:
-        raise ValueError("Feed rate must be positive.")
+    if feed <= 0:
+        raise ValueError("Feed rate must be greater than zero.")
 
-    if PEN_UP_Z == PEN_DOWN_Z:
-        raise ValueError("Pen-up and pen-down positions must differ.")
+    available_width = MAX_X - 2 * margin
+    available_height = MAX_Y - 2 * margin
 
-    # Available dimensions after margins.
-    available_width = MAX_X - 2 * margin_mm
-    available_height = MAX_Y - 2 * margin_mm
-
-    # Reject requested heights that exceed the usable board height.
-    if height_mm > available_height:
-        raise ValueError(
-            f"Requested text height of {height_mm:.2f} mm "
-            f"exceeds the available board height of "
-            f"{available_height:.2f} mm."
-        )
-
-    # ==========================================
-    # Load font and generate line segments
-    # ==========================================
+    # --------------------------------------
+    # Load the Hershey font
+    # --------------------------------------
 
     font = HersheyFonts()
     font.load_default_font("cursive")
 
-    lines = list(font.lines_for_text(text))
+    # Each item represents a line segment:
+    # ((x1, y1), (x2, y2))
+    raw_lines = list(font.lines_for_text(text))
 
-    if not lines:
-        raise ValueError("No drawable text was generated.")
+    if not raw_lines:
+        raise ValueError(
+            "No drawable strokes were generated for the supplied text."
+        )
 
-    # Find font-coordinate boundaries.
-    xs = []
-    ys = []
+    # --------------------------------------
+    # Find the original text bounds
+    # --------------------------------------
 
-    for (x1, y1), (x2, y2) in lines:
-        xs.extend([x1, x2])
-        ys.extend([y1, y2])
+    all_x = []
+    all_y = []
 
-    min_font_x = min(xs)
-    max_font_x = max(xs)
-    min_font_y = min(ys)
-    max_font_y = max(ys)
+    for (x1, y1), (x2, y2) in raw_lines:
+        all_x.extend([x1, x2])
+        all_y.extend([y1, y2])
 
-    original_width = max_font_x - min_font_x
-    original_height = max_font_y - min_font_y
+    min_x = min(all_x)
+    max_x = max(all_x)
+    min_y = min(all_y)
+    max_y = max(all_y)
 
-    # ==========================================
-    # Calculate scale for the requested height
-    # ==========================================
+    original_width = max_x - min_x
+    original_height = max_y - min_y
 
-    if original_height > 0:
-        scale = height_mm / original_height
-    elif original_width > 0:
-        scale = height_mm / original_width
-    else:
+    if original_width <= 0 and original_height <= 0:
         raise ValueError("Text has zero width and height.")
+
+    # --------------------------------------
+    # Calculate the scale to fit both axes
+    # --------------------------------------
+
+    # Scale required to reach the requested height.
+    if original_height > 0:
+        height_scale = height_mm / original_height
+        board_height_scale = available_height / original_height
+    else:
+        height_scale = float("inf")
+        board_height_scale = float("inf")
+
+    # Scale allowed by the available board width.
+    if original_width > 0:
+        width_scale = available_width / original_width
+    else:
+        width_scale = float("inf")
+
+    # Use the smallest scale so the text fits in both dimensions.
+    scale = min(
+        height_scale,
+        width_scale,
+        board_height_scale,
+    )
+
+    if scale <= 0 or not scale < float("inf"):
+        raise ValueError("Unable to calculate a valid text scale.")
 
     text_width = original_width * scale
     text_height = original_height * scale
 
-    # Reject text that would exceed the usable width.
-    if text_width > available_width:
-        raise ValueError(
-            f"Text cannot fit at the requested height of "
-            f"{height_mm:.2f} mm.\n"
-            f"Required width: {text_width:.2f} mm.\n"
-            f"Available width: {available_width:.2f} mm.\n"
-            f"Reduce the requested height or shorten the text."
+    # --------------------------------------
+    # Report the final text size
+    # --------------------------------------
+
+    if scale < height_scale:
+        print(
+            "Text scaled down to fit the board.\n"
+            f"Requested height: {height_mm:.2f} mm\n"
+            f"Final height:     {text_height:.2f} mm\n"
+            f"Final width:      {text_width:.2f} mm"
+        )
+    else:
+        print(
+            "Text fits the board at the requested height.\n"
+            f"Final height: {text_height:.2f} mm\n"
+            f"Final width:  {text_width:.2f} mm"
         )
 
-    # Explicit height check.
-    if text_height > available_height:
-        raise ValueError(
-            f"Text height ({text_height:.2f} mm) exceeds "
-            f"available height ({available_height:.2f} mm)."
-        )
+    # --------------------------------------
+    # Center the text on the board
+    # --------------------------------------
 
-    # ==========================================
-    # Convert font coordinates to machine coordinates
-    # ==========================================
+    # Available space remaining after scaling.
+    remaining_width = available_width - text_width
+    remaining_height = available_height - text_height
 
-    def transform(x, y):
-        machine_x = margin_mm + (x - min_font_x) * scale
-        machine_y = margin_mm + (max_font_y - y) * scale
-        return machine_x, machine_y
+    # Center the text within the drawable area.
+    offset_x = margin + remaining_width / 2
+    offset_y = margin + remaining_height / 2
 
-    # ==========================================
-    # Generate G-code
-    # ==========================================
+    # --------------------------------------
+    # Transform text coordinates to machine coordinates
+    # --------------------------------------
 
-    gcode = [
-        "; HagoRobo text drawing",
-        "; Generated by main.py",
-        "; Board dimensions: 330.2 x 228.6 mm",
-        "G21",  # Millimeters
-        "G90",  # Absolute positioning
-        f"G1 F{feed_rate}",
-    ]
+    transformed_lines = []
 
-    pen_is_up = None
+    for (x1, y1), (x2, y2) in raw_lines:
 
-    def raise_pen():
-        nonlocal pen_is_up
+        # Scale and translate X coordinates.
+        machine_x1 = offset_x + (x1 - min_x) * scale
+        machine_x2 = offset_x + (x2 - min_x) * scale
 
-        if pen_is_up is not True:
-            gcode.append(f"G0 Z{PEN_UP_Z:.3f}")
-            pen_is_up = True
+        # Flip Y because font coordinates and machine coordinates
+        # may use opposite vertical directions.
+        machine_y1 = offset_y + (max_y - y1) * scale
+        machine_y2 = offset_y + (max_y - y2) * scale
 
-    def lower_pen():
-        nonlocal pen_is_up
+        # Check every endpoint against software travel limits.
+        check_bounds(machine_x1, machine_y1, margin)
+        check_bounds(machine_x2, machine_y2, margin)
 
-        if pen_is_up is not False:
-            gcode.append(f"G1 Z{PEN_DOWN_Z:.3f}")
-            pen_is_up = False
-
-    # Establish initial pen-up position.
-    raise_pen()
-
-    # Draw connected segments without unnecessary pen lifts.
-    previous_end = None
-
-    for (x1, y1), (x2, y2) in lines:
-        start_x, start_y = transform(x1, y1)
-        end_x, end_y = transform(x2, y2)
-
-        check_bounds(start_x, start_y, margin_mm)
-        check_bounds(end_x, end_y, margin_mm)
-
-        connected = (
-            previous_end is not None
-            and abs(start_x - previous_end[0]) < EPSILON
-            and abs(start_y - previous_end[1]) < EPSILON
-        )
-
-        if not connected:
-            raise_pen()
-
-            gcode.append(
-                f"G0 X{start_x:.3f} Y{start_y:.3f}"
+        transformed_lines.append(
+            (
+                (machine_x1, machine_y1),
+                (machine_x2, machine_y2),
             )
-
-            lower_pen()
-
-        gcode.append(
-            f"G1 X{end_x:.3f} Y{end_y:.3f}"
         )
 
-        previous_end = (end_x, end_y)
+    # --------------------------------------
+    # Generate G-code
+    # --------------------------------------
 
-    # Raise the pen once at the end if it is down.
-    raise_pen()
+    gcode = []
 
-    gcode.append("; End of drawing")
+    gcode.append("; HagoRobo generated G-code")
+    gcode.append(f"; Text: {text}")
+    gcode.append(f"; Board size: {MAX_X:.2f} x {MAX_Y:.2f} mm")
+    gcode.append(f"; Text width: {text_width:.2f} mm")
+    gcode.append(f"; Text height: {text_height:.2f} mm")
+    gcode.append(f"; Feed rate: {feed:.2f} mm/min")
+    gcode.append("")
+    gcode.append("G21 ; Use millimeters")
+    gcode.append("G90 ; Absolute positioning")
+    gcode.append(f"G0 Z{PEN_UP_Z:.3f} ; Lift chalk")
+
+    for (x1, y1), (x2, y2) in transformed_lines:
+
+        # Move to the start of the stroke with chalk lifted.
+        gcode.append(
+            f"G0 X{x1:.3f} Y{y1:.3f}"
+        )
+
+        # Lower the chalk.
+        gcode.append(
+            f"G1 Z{PEN_DOWN_Z:.3f} F{feed:.1f}"
+        )
+
+        # Draw the stroke.
+        gcode.append(
+            f"G1 X{x2:.3f} Y{y2:.3f} F{feed:.1f}"
+        )
+
+        # Lift the chalk before moving to the next stroke.
+        gcode.append(
+            f"G0 Z{PEN_UP_Z:.3f}"
+        )
+
+    gcode.append("")
+    gcode.append("; End of text")
+    gcode.append(f"G0 Z{PEN_UP_Z:.3f}")
     gcode.append("M5")
     gcode.append("M30")
 
-    # ==========================================
-    # Save only after all validation succeeds
-    # ==========================================
+    return "\n".join(gcode) + "\n"
 
-    output_path = Path(output_file)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text("\n".join(gcode) + "\n")
 
-    print(f"Text: {text}")
-    print(f"Segments: {len(lines)}")
-    print(
-        f"Text dimensions: {text_width:.2f} x "
-        f"{text_height:.2f} mm"
-    )
-    print(
-        f"Board dimensions: {MAX_X:.2f} x "
-        f"{MAX_Y:.2f} mm"
-    )
-    print(
-        f"Usable area: {available_width:.2f} x "
-        f"{available_height:.2f} mm"
-    )
-    print(f"Pen up Z: {PEN_UP_Z:.2f} mm")
-    print(f"Pen down Z: {PEN_DOWN_Z:.2f} mm")
-    print(f"Feed rate: {feed_rate} mm/min")
-    print(f"Saved G-code to: {output_path.resolve()}")
-
+# ==========================================
+# Command-line interface
+# ==========================================
 
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Generate G-code for HagoRobo with strict "
-            "text-height and board-width validation."
+            "Convert text into G-code for the HagoRobo "
+            "chalkboard-writing robot. Text is automatically "
+            "scaled to fit both board dimensions."
         )
     )
 
     parser.add_argument(
         "text",
-        help="Text to draw",
+        type=str,
+        help="The text to write on the board.",
     )
 
     parser.add_argument(
         "--output",
-        default="output/test.gcode",
-        help="Output G-code file path",
+        type=str,
+        default="output.gcode",
+        help="Output G-code filename (default: output.gcode).",
     )
 
     parser.add_argument(
         "--height",
         type=float,
         default=DEFAULT_HEIGHT,
-        help="Requested text height in millimeters",
+        help=(
+            "Requested maximum text height in mm. "
+            "Text may be scaled down to fit (default: 10 mm)."
+        ),
     )
 
     parser.add_argument(
         "--margin",
         type=float,
         default=DEFAULT_MARGIN,
-        help="Margin from board edges in millimeters",
+        help="Minimum margin from each board edge in mm (default: 10 mm).",
     )
 
     parser.add_argument(
         "--feed",
-        type=int,
+        type=float,
         default=DEFAULT_FEED,
-        help="Drawing feed rate in mm/min",
+        help="XY movement feed rate in mm/min (default: 800).",
     )
 
     args = parser.parse_args()
 
+    # --------------------------------------
+    # Convert the input text
+    # --------------------------------------
+
     try:
-        text_to_gcode(
+        gcode = text_to_gcode(
             text=args.text,
-            output_file=args.output,
             height_mm=args.height,
-            margin_mm=args.margin,
-            feed_rate=args.feed,
+            margin=args.margin,
+            feed=args.feed,
         )
+
+        # ----------------------------------
+        # Save the G-code file
+        # ----------------------------------
+
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(gcode, encoding="utf-8")
+
+        print(f"\nG-code successfully saved to: {output_path}")
+        print("Review the generated file before running the robot.")
+
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
