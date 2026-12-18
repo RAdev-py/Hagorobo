@@ -16,9 +16,19 @@ DEFAULT_HEIGHT = 10.0
 DEFAULT_FEED = 800.0
 
 PEN_UP_Z = 0.0
-PEN_DOWN_Z = 5.0
+PEN_DOWN_Z = 7.0
 
 EPSILON = 0.001     # Coordinate matching tolerance, in mm
+
+# ==========================================
+# Physical movement calibration
+# ==========================================
+
+# Ratio = commanded_mm / actual_mm (< 1.0 when actual travel exceeds commanded).
+# Measured on X: 100.0 mm commanded = 11 inches (279.4 mm) actual.
+# Update CALIBRATION_Y once you measure actual travel for a 100 mm Y move.
+CALIBRATION_X = 50.0 / 203.2
+CALIBRATION_Y = 50.0 / 177.8
 
 
 # ==========================================
@@ -58,7 +68,10 @@ def text_to_gcode(
     """
     Convert text into G-code using Hershey cursive strokes.
 
-    Text is scaled proportionally to fit both board dimensions.
+    Text is scaled to fit the physical board dimensions in real
+    millimeters, then converted to commanded G-code coordinates
+    using the XY movement calibration factors.
+
     Connected consecutive segments are drawn without lifting
     the chalk between them.
     """
@@ -84,6 +97,9 @@ def text_to_gcode(
 
     if feed <= 0:
         raise ValueError("Feed rate must be greater than zero.")
+
+    if CALIBRATION_X <= 0 or CALIBRATION_Y <= 0:
+        raise ValueError("Calibration factors must be greater than zero.")
 
     available_width = MAX_X - 2 * margin
     available_height = MAX_Y - 2 * margin
@@ -124,78 +140,88 @@ def text_to_gcode(
     if original_width <= 0 and original_height <= 0:
         raise ValueError("Text has zero width and height.")
 
+    if original_width <= 0:
+        raise ValueError("Text has zero width.")
+
+    if original_height <= 0:
+        raise ValueError("Text has zero height.")
+
     # --------------------------------------
-    # Calculate scale to fit both dimensions
+    # Calculate physical scale (mm per font unit)
     # --------------------------------------
 
-    height_scale = (
-        height_mm / original_height
-        if original_height > 0
-        else float("inf")
-    )
+    height_scale = height_mm / original_height
+    width_scale = available_width / original_width
+    board_height_scale = available_height / original_height
 
-    width_scale = (
-        available_width / original_width
-        if original_width > 0
-        else float("inf")
-    )
-
-    board_height_scale = (
-        available_height / original_height
-        if original_height > 0
-        else float("inf")
-    )
-
-    # Scale to the requested height unless width or board
-    # height requires the text to be reduced further.
-    scale = min(
+    phys_scale = min(
         height_scale,
         width_scale,
         board_height_scale,
     )
 
-    if scale <= 0 or scale == float("inf"):
+    if phys_scale <= 0 or phys_scale == float("inf"):
         raise ValueError("Unable to calculate a valid text scale.")
 
-    text_width = original_width * scale
-    text_height = original_height * scale
+    # Target physical text dimensions on the board (in mm).
+    text_width = original_width * phys_scale
+    text_height = original_height * phys_scale
+
+    # Commanded G-code spans that will be emitted.
+    command_width = text_width * CALIBRATION_X
+    command_height = text_height * CALIBRATION_Y
 
     # --------------------------------------
     # Report final text dimensions
     # --------------------------------------
 
-    if scale < height_scale:
+    if (
+        text_height < height_mm - 0.01
+        or text_width > available_width
+        or text_height > available_height
+    ):
         print(
-            "Text scaled down to fit the board.\n"
-            f"Requested height: {height_mm:.2f} mm\n"
-            f"Final height:     {text_height:.2f} mm\n"
-            f"Final width:      {text_width:.2f} mm"
+            "Text scaled to fit the board.\n"
+            f"Requested physical height: {height_mm:.2f} mm\n"
+            f"Target physical height:    {text_height:.2f} mm (commanded: {command_height:.2f} mm)\n"
+            f"Target physical width:     {text_width:.2f} mm (commanded: {command_width:.2f} mm)"
         )
     else:
         print(
             "Text fits at the requested height.\n"
-            f"Final height: {text_height:.2f} mm\n"
-            f"Final width:  {text_width:.2f} mm"
+            f"Target physical height:    {text_height:.2f} mm (commanded: {command_height:.2f} mm)\n"
+            f"Target physical width:     {text_width:.2f} mm (commanded: {command_width:.2f} mm)"
         )
 
     # --------------------------------------
     # Center text within drawable area
     # --------------------------------------
 
-    offset_x = margin + (available_width - text_width) / 2
-    offset_y = margin + (available_height - text_height) / 2
+    # Shift in physical mm: negative X = left, negative Y = down
+    OFFSET_SHIFT_X = -20
+    OFFSET_SHIFT_Y = -20
+
+    physical_offset_x = (
+        margin + (available_width - text_width) / 2 + OFFSET_SHIFT_X
+    )
+    physical_offset_y = (
+        margin + (available_height - text_height) / 2 + OFFSET_SHIFT_Y
+    )
 
     # --------------------------------------
-    # Transform font coordinates to machine coordinates
+    # Transform font coordinates
     # --------------------------------------
 
     def transform(x, y):
-        machine_x = offset_x + (x - min_x) * scale
+        physical_x = physical_offset_x + (x - min_x) * phys_scale
+        physical_y = physical_offset_y + (max_y - y) * phys_scale
 
-        # Flip the Y axis to match machine coordinates.
-        machine_y = offset_y + (max_y - y) * scale
+        check_bounds(physical_x, physical_y, margin)
 
-        return machine_x, machine_y
+        command_x = physical_x * CALIBRATION_X
+        command_y = physical_y * CALIBRATION_Y
+
+        return command_x, command_y
 
     # --------------------------------------
     # G-code helper functions
@@ -215,11 +241,12 @@ def text_to_gcode(
 
     gcode.append("; HagoRobo generated G-code")
     gcode.append(f"; Text: {text}")
-    gcode.append(f"; Board size: {MAX_X:.2f} x {MAX_Y:.2f} mm")
-    gcode.append(f"; Text width: {text_width:.2f} mm")
-    gcode.append(f"; Text height: {text_height:.2f} mm")
-    gcode.append(f"; Scale factor: {scale:.6f}")
-    gcode.append(f"; Feed rate: {feed:.2f} mm/min")
+    gcode.append(f"; Physical board: {MAX_X:.2f} x {MAX_Y:.2f} mm")
+    gcode.append(f"; Target physical text width: {text_width:.2f} mm (cmd: {command_width:.2f} mm)")
+    gcode.append(f"; Target physical text height: {text_height:.2f} mm (cmd: {command_height:.2f} mm)")
+    gcode.append(f"; X calibration factor: {CALIBRATION_X:.6f}")
+    gcode.append(f"; Y calibration factor: {CALIBRATION_Y:.6f}")
+    gcode.append(f"; XY feed rate: {feed:.2f} mm/min")
     gcode.append("")
     gcode.append("G21 ; Use millimeters")
     gcode.append("G90 ; Absolute positioning")
@@ -236,9 +263,6 @@ def text_to_gcode(
         start_x, start_y = transform(x1, y1)
         end_x, end_y = transform(x2, y2)
 
-        check_bounds(start_x, start_y, margin)
-        check_bounds(end_x, end_y, margin)
-
         connected = (
             previous_end is not None
             and abs(start_x - previous_end[0]) < EPSILON
@@ -246,7 +270,6 @@ def text_to_gcode(
         )
 
         if not connected:
-            # A new disconnected stroke requires repositioning.
             raise_pen()
 
             gcode.append(
@@ -255,14 +278,16 @@ def text_to_gcode(
 
             lower_pen()
 
-        # Draw the segment. If connected, keep the chalk down.
         gcode.append(
             f"G1 X{end_x:.3f} Y{end_y:.3f} F{feed:.1f}"
         )
 
         previous_end = (end_x, end_y)
 
-    # Raise chalk after the final stroke.
+    # --------------------------------------
+    # Finish program
+    # --------------------------------------
+
     raise_pen()
 
     gcode.append("M5")
@@ -278,10 +303,10 @@ def text_to_gcode(
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Convert text into G-code for HagoRobo. "
-            "Text is proportionally scaled to fit both board "
-            "dimensions, and connected consecutive segments "
-            "are drawn without unnecessary pen lifts."
+            "Convert text into calibrated G-code for HagoRobo. "
+            "Text is proportionally scaled to fit the physical "
+            "board dimensions, with connected strokes drawn "
+            "without unnecessary pen lifts."
         )
     )
 
@@ -294,22 +319,22 @@ def main():
     parser.add_argument(
         "--output",
         type=str,
-        default="output.gcode",
-        help="Output G-code filename (default: output.gcode).",
+        default="output/test.gcode",
+        help="Output G-code filename (default: output/test.gcode).",
     )
 
     parser.add_argument(
         "--height",
         type=float,
         default=DEFAULT_HEIGHT,
-        help="Requested maximum text height in mm (default: 10).",
+        help="Requested physical text height in mm (default: 10).",
     )
 
     parser.add_argument(
         "--margin",
         type=float,
         default=DEFAULT_MARGIN,
-        help="Margin from each board edge in mm (default: 10).",
+        help="Physical margin from each board edge in mm (default: 10).",
     )
 
     parser.add_argument(
@@ -329,7 +354,7 @@ def main():
             feed=args.feed,
         )
 
-        output_path = Path(args.output)
+        output_path = Path.home() / "Desktop" / args.output
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(gcode, encoding="utf-8")
 
